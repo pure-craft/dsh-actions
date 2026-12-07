@@ -5,7 +5,7 @@ import { RunServiceError } from '../src/host/run/index.js';
 import { createRunService } from '../src/host/run/service.js';
 import type { ShellExecRequestLike } from '../src/host/run/service.js';
 import type { ActionChange, ActionLayerSnapshot, ConfigurableActionLayer } from '../src/host/config/action-store.js';
-import type { ActionLayerStoreLike, ApprovalServiceLike, ToolDefinitionLike, ToolRunContextLike } from '../src/host/tools/index.js';
+import type { ActionLayerStoreLike, ApprovalServiceLike, SandboxPolicyResolverLike, ToolDefinitionLike, ToolRunContextLike } from '../src/host/tools/index.js';
 import { createActionToolDefinitions } from '../src/host/tools/index.js';
 
 function action(overrides: Partial<ProjectActionSummary> = {}): ProjectActionSummary {
@@ -40,9 +40,9 @@ class Layers implements ActionLayerStoreLike {
   async update(layer: ConfigurableActionLayer, label: string, _revision: string, changes: readonly ActionChange[]): Promise<{ path: string; before: ActionEntryConfig; after: ActionEntryConfig }> { const before = this.entries.get(this.key(layer, label))!; const after = { ...before }; for (const change of changes) if (change.operation === 'set-field') Object.assign(after, { [change.field]: change.value }); this.entries.set(this.key(layer, label), after); return { path: `/${layer}.json`, before, after }; }
   async delete(layer: ConfigurableActionLayer, label: string): Promise<{ path: string; before: ActionEntryConfig }> { const before = this.entries.get(this.key(layer, label))!; this.entries.delete(this.key(layer, label)); return { path: `/${layer}.json`, before }; }
 }
-function fixture(overrides: { actions?: ProjectActionSummary[]; approval?: ApprovalServiceLike; layers?: Layers } = {}) {
+function fixture(overrides: { actions?: ProjectActionSummary[]; approval?: ApprovalServiceLike; layers?: Layers; sandboxPolicy?: SandboxPolicyResolverLike } = {}) {
   const runs = new Runs(); const layers = overrides.layers ?? new Layers();
-  const definitions = createActionToolDefinitions({ catalog: { loadCatalog: async (workspace, sessionId) => ({ apiVersion: 1, workspace, sources: [], actions: overrides.actions ?? [action()], runs: runs.listRuns({ workspace, sessionId }) }) }, runs, actionLayers: layers, approval: overrides.approval, sandboxPolicy: { resolve: ({ mode }) => ({ mode: mode ?? 'workspace-write', workspaceRoot: '/ws', sessionId: 's1' }) } });
+  const definitions = createActionToolDefinitions({ catalog: { loadCatalog: async (workspace, sessionId) => ({ apiVersion: 1, workspace, sources: [], actions: overrides.actions ?? [action()], runs: runs.listRuns({ workspace, sessionId }) }) }, runs, actionLayers: layers, approval: overrides.approval, sandboxPolicy: overrides.sandboxPolicy ?? { resolve: ({ mode }) => ({ mode: mode ?? 'workspace-write', workspaceRoot: '/ws', sessionId: 's1' }) } });
   const get = (name: string): ToolDefinitionLike => definitions.find((item) => item.name === name)!;
   const exec: ToolRunContextLike = { agent: { id: 's1', session: { header: { cwd: '/ws' } } }, callId: 'call-1' };
   return { definitions, get, exec, runs, layers };
@@ -110,6 +110,61 @@ describe('actions_configure', () => {
 });
 
 
+describe('session approval policy diagnostics', () => {
+  it('reports the block only on Actions requiring confirmation and only in the affected session', async () => {
+    const disabledSession = { header: { cwd: '/ws' } };
+    const approval: ApprovalServiceLike = {
+      request: async () => { throw new Error('query must not request approval'); },
+      overrideOf: (session) => session === disabledSession ? 'never' : 'ask',
+    };
+    const { get } = fixture({ approval, actions: [
+      action({ approval: 'agent' }),
+      action({ id: 'workspace:check', label: 'check' }),
+    ] });
+    const query = get('actions_query');
+    const blocked = { agent: { id: 's1', session: disabledSession } };
+    const allowed = { agent: { id: 's2', session: { header: { cwd: '/ws' } } } };
+    expect(await query.execute({}, blocked)).toMatchObject({ actions: [
+      { id: 'workspace:build', runBlock: { reason: 'approval-policy-disabled' } },
+      { id: 'workspace:check' },
+    ] });
+    const detail = (actionId: string) => ({ selector: { kind: 'action', actionId } });
+    expect(await query.execute(detail('workspace:check'), blocked)).not.toHaveProperty('runBlock');
+    expect(await query.execute(detail('workspace:build'), blocked)).toMatchObject({ runBlock: { reason: 'approval-policy-disabled' } });
+    expect(await query.execute(detail('workspace:build'), allowed)).not.toHaveProperty('runBlock');
+  });
+
+  it.each(['agent', 'always'] as const)('inherits existing full access without prompting for %s', async (mode) => {
+    const inherited = { mode: 'danger-full-access', workspaceRoot: '/ws', sessionId: 's1' } as const;
+    const { get, exec, runs } = fixture({ actions: [action({ approval: mode })], approval: {
+      request: async () => { throw new Error('must not prompt with inherited full access'); },
+      overrideOf: () => 'never',
+    }, sandboxPolicy: {
+      resolve: (scope) => {
+        expect(scope).toEqual({ session: exec.agent?.session });
+        return inherited;
+      },
+    } });
+    const result = await get('actions_query').execute({}, exec) as { actions: unknown[] };
+    expect(result.actions[0]).not.toHaveProperty('runBlock');
+    expect(await get('actions_run').execute({ actionId: 'workspace:build' }, exec)).toMatchObject({ kind: 'started' });
+    expect(runs.calls).toHaveLength(1);
+    expect(runs.calls[0]?.sandboxPolicy).toBe(inherited);
+  });
+
+  it.each(['agent', 'always'] as const)('does not prompt or start a run for %s when the session is restricted and prompts are disabled', async (mode) => {
+    const { get, exec, runs } = fixture({ actions: [action({ approval: mode })], approval: {
+      request: async () => { throw new Error('disabled policy must not request approval'); },
+      overrideOf: () => 'never',
+    } });
+    expect(await get('actions_run').execute({ actionId: 'workspace:build' }, exec)).toMatchObject({
+      kind: 'approval-declined', outcome: 'rejected', reason: 'approval-policy-disabled',
+      message: expect.stringContaining('permission preset'),
+    });
+    expect(runs.calls).toEqual([]);
+  });
+});
+
 describe('one-time elevated approval and retry', () => {
   it('replays a real run-service snapshot without substituting input literals twice', async () => {
     const requests: ShellExecRequestLike[] = [];
@@ -143,7 +198,10 @@ describe('one-time elevated approval and retry', () => {
     expect(runs.calls[0]?.sandboxPolicy?.mode).toBe('danger-full-access');
   });
   it('keeps approval never sandboxed without requesting approval', async () => {
-    const { get, exec, runs } = fixture({ approval: { request: async () => { throw new Error('must not ask'); } } });
+    const { get, exec, runs } = fixture({ approval: {
+      request: async () => { throw new Error('must not ask'); },
+      overrideOf: () => 'never',
+    } });
     await get('actions_run').execute({ actionId: 'workspace:build' }, exec);
     expect(runs.calls[0]?.sandboxPolicy?.mode).toBe('workspace-write');
   });
@@ -164,6 +222,18 @@ describe('one-time elevated approval and retry', () => {
     await get('actions_run').execute({ retryRunId: 'run-1', justification: 'Git metadata is outside the worktree.' }, exec);
     expect(runs.actions[0]).toMatchObject({ command: 'old command', cwd: '/ws/old', env: { TARGET: 'old' } });
     expect(runs.calls[0]).toMatchObject({ retryOf: 'run-1', evaluatedSnapshot: true, params: { target: 'old' }, sandboxPolicy: { mode: 'danger-full-access' } });
+  });
+  it('does not reuse the no-prompt full-access exception for an elevated retry', async () => {
+    const { get, exec, runs } = fixture({
+      approval: { overrideOf: () => 'never', request: async () => { throw new Error('prompts are disabled'); } },
+      sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access', workspaceRoot: '/ws' }) },
+    });
+    runs.snapshot = action({ approval: 'always' });
+    runs.rows.push(run({ status: 'failed', sandboxMode: 'workspace-write' }));
+    expect(await get('actions_run').execute({ retryRunId: 'run-1', justification: 'Retry the failed run.' }, exec)).toMatchObject({
+      kind: 'approval-declined', reason: 'approval-policy-disabled',
+    });
+    expect(runs.calls).toHaveLength(0);
   });
   it('does not permit cross-session retries', async () => {
     const { get, exec, runs } = fixture(); runs.rows.push(run({ status: 'failed', sessionId: 'other' }));

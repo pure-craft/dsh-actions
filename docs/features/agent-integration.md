@@ -24,13 +24,13 @@
 
 ## 审批流
 
-`approval: "agent"` 或 `"always"` 的任务，Agent 调用 `actions_run` 时先经宿主审批通道询问用户；回答以 `approval-declined` 返回（`rejected` / `cancelled` / `unavailable`——后者表示部署没有审批通道，此时失败关闭）。Agent 的正确姿态是尊重拒绝：不自动重试、不用 shell 绕行。`actions_configure` 同样必经批准（Agent 给自己造可执行命令属高危操作）。
+`approval: "agent"` 或 `"always"` 的任务，Agent 调用 `actions_run` 时通常先经宿主审批通道询问用户；回答以 `approval-declined` 返回（`rejected` / `cancelled` / `unavailable`——后者表示部署没有审批通道，此时失败关闭）。Agent 的正确姿态是尊重拒绝：不自动重试、不用 shell 绕行。`actions_configure` 同样必经批准（Agent 给自己造可执行命令属高危操作）。
 
 
 ### 单次扩权与失败重试
 
 - `approval: never`：继承会话沙箱，不自动扩权。
-- `approval: agent/always`：参数先求值，审批展示实际命令、目录及本次 `danger-full-access`；一次批准同时授权运行和扩权。不修改会话策略，审批拒绝、取消或不可用均不启动。
+- `approval: agent/always`：DSH 会话已是「完全权限 + 不询问」时，普通运行直接继承权限，不弹窗；受限会话关闭询问时不启动。其余情况下，参数先求值，审批展示实际命令、目录及本次 `danger-full-access`；一次批准同时授权运行和扩权。不修改会话策略，审批拒绝、取消或不可用均不启动。
 - 失败结果中的 `sandboxMode` 记录执行权限；宿主确认拒绝时 `failureKind: sandbox-denied`，仅输出疑似权限错误时为 `permission-error`（不代表确认沙箱拒绝）。`failureHint` 给出恢复指引，普通业务失败不建议提权。
 - 先检查输出及部分副作用，再用下面的调用申请重试。不能同时传 `actionId` 或 `params`；只允许当前会话、当前工作区中保留的失败运行，且不能再次提权已使用 full access 的运行。
 

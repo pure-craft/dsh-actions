@@ -53,13 +53,17 @@ Two rules matter: **substitution is literal — no quoting, no escaping** (if a 
 
 ## `approval` (approval requirement)
 
-- `never` (default): no prompt.
-- `agent`: an agent tool call asks the user first, through the host's approval channel; the panel is unaffected.
-- `always`: the agent asks; the panel additionally shows a confirmation dialog (an acknowledge checkbox) before running.
+**For normal Agent runs, the DSH session policy takes precedence.** When you select full access with prompts disabled, existing `agent` or `always` Actions need no config changes: they use the session's existing permissions without prompting or requesting elevation.
 
-If the user declines, the result is `approval-declined` (no instance is started). Anything irreversible — deleting data, deploying, writing to external systems — must be marked `agent` or `always`. Parameters are evaluated before approval so it shows the actual execution.
+| `approval` | Agent: full access, prompts disabled | Agent: prompts enabled | Agent: restricted access, prompts disabled | Manual panel run |
+| --- | --- | --- | --- | --- |
+| `never` (default) | Runs directly | Uses session permissions without prompting | Uses session permissions without prompting | No additional confirmation |
+| `agent` | Runs directly | Requests approval | Does not start | No additional confirmation |
+| `always` | Runs directly | Requests approval | Does not start | Requires confirmation |
 
-For Agent calls, `never` inherits the session sandbox; `agent/always` explicitly requests one-time `danger-full-access` in the same approval, without changing session policy. Permission failures can request new approval through `actions_run` with `retryRunId` and `justification`.
+When approval is required, the prompt shows the actual execution with parameters evaluated and explicitly requests `danger-full-access` for that run only. Approval does not change the session policy. A refusal returns `approval-declined` without starting a new instance. An elevated retry using `retryRunId` and `justification` still needs separate approval.
+
+For example, an existing publish Action with `approval: "always"` can run directly when called by an Agent in a full-access session with prompts disabled. Clicking Run in the panel still requires confirmation.
 
 ## `presentation.panel` (presentation mode)
 

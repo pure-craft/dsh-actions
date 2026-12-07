@@ -24,13 +24,13 @@ The result of `actions_run` is a discriminated union: `started` (new instance), 
 
 ## Approval flow
 
-For a task with `approval: "agent"` or `"always"`, an agent calling `actions_run` asks the user first, through the host's approval channel; the answer comes back as `approval-declined` (`rejected` / `cancelled` / `unavailable` — the last means the deployment has no approval channel, in which case it fails closed). The agent's correct posture is to respect the refusal: no automatic retry, no shell detour. `actions_configure` likewise always requires approval (an agent authoring an executable command for itself is high-risk by definition).
+For a task with `approval: "agent"` or `"always"`, an agent calling `actions_run` normally asks the user first, through the host's approval channel; the answer comes back as `approval-declined` (`rejected` / `cancelled` / `unavailable` — the last means the deployment has no approval channel, in which case it fails closed). The agent's correct posture is to respect the refusal: no automatic retry, no shell detour. `actions_configure` likewise always requires approval (an agent authoring an executable command for itself is high-risk by definition).
 
 
 ### One-time elevation and failure retry
 
 - `approval: never`: inherit the session sandbox, with no automatic elevation.
-- `approval: agent/always`: evaluate parameters first; show the actual command, directory and one-time `danger-full-access` in one combined approval. The session policy is unchanged. Rejected, cancelled or unavailable approval starts nothing.
+- `approval: agent/always`: a normal run inherits full access without prompting when the DSH session already has full access and explicitly disables prompts. Restricted sessions with prompts disabled cannot start it. Otherwise, evaluate parameters first; show the actual command, directory and one-time `danger-full-access` in one combined approval. The session policy is unchanged. Rejected, cancelled or unavailable approval starts nothing.
 - Failure summaries record `sandboxMode`. `failureKind: sandbox-denied` means the Host reported a denial; `permission-error` means output only suggests a permission problem, not a confirmed sandbox denial. `failureHint` provides recovery guidance; ordinary business failures do not recommend elevation.
 - Inspect output and partial side effects first, then request a retry as below. Do not combine it with `actionId` or `params`. Only retained failed runs in this session and workspace are eligible; runs already using full access cannot be escalated again.
 

@@ -51,7 +51,7 @@ Credentials never go into the config file: the script reads `JENKINS_TOKEN`, and
 
 - **Trigger a build**: fill in the job name in the panel form (or have the agent call with `params`); output streams live;
 - **Check status**: the `append` mode puts each query below the previous one, forming a timeline of status;
-- **Parameterized release**: the `select` dropdown narrows the environment to legal values, and `approval: "always"` means you cannot click wrong — a person gets a confirmation dialog, an agent asks you first;
+- **Parameterized release**: the `select` dropdown narrows the environment to legal values, and `approval: "always"` requires confirmation for manual panel runs; Agent runs follow the [DSH session approval policy](https://github.com/pure-craft/dsh-actions/blob/main/docs/features/configuration.en.md#approval-approval-requirement);
 - **Spending the week validating staging?** Pass `env=staging` explicitly on each run; there is no session parameter memory. For a reusable entry, create the session variant below;
 - **Want a dedicated "release to staging" entry?** Have the agent register a session-level variant with `actions_configure` + `extends: "global:ci-release"` + a derived env input with `default: "staging"` (registration always needs your approval), then promote it to the global layer if it earns its keep.
 

@@ -17,7 +17,10 @@ export interface ToolsLike { register(definition: ToolDefinitionLike): () => voi
 export interface ActionCatalogProvider { loadCatalog(workspace: string, sessionId?: string): Promise<ActionsCatalog> }
 export interface SandboxPolicyResolverLike { resolve(scope: { session?: unknown; mode?: SandboxExecutionPolicyLike['mode'] }): SandboxExecutionPolicyLike | undefined }
 export type ApprovalOutcomeLike = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
-export interface ApprovalServiceLike { request(request: { agent: ToolAgentLike; toolName: string; callId?: string; reason?: string; signal?: AbortSignal }): Promise<ApprovalOutcomeLike> }
+export interface ApprovalServiceLike {
+  request(request: { agent: ToolAgentLike; toolName: string; callId?: string; reason?: string; signal?: AbortSignal }): Promise<ApprovalOutcomeLike>;
+  overrideOf?(session: NonNullable<ToolAgentLike['session']>): 'ask' | 'never' | undefined;
+}
 export interface ActionLayerStoreLike {
   inspect(layer: ConfigurableActionLayer, label: string, workspace: string, sessionId: string): Promise<ActionLayerSnapshot>;
   create(layer: ConfigurableActionLayer, entry: ActionEntryConfig, workspace: string, sessionId: string): Promise<{ path: string }>;
@@ -55,7 +58,28 @@ function renderJson(value: unknown): TextBlockLike[] { return text(JSON.stringif
 function paramsEqual(left: Record<string, string> | undefined, right: Record<string, string>): boolean { const given = left ?? {}; return [...new Set([...Object.keys(given), ...Object.keys(right)])].every((key) => (given[key] ?? '') === (right[key] ?? '')); }
 function conflictPrecheck(deps: ActionToolsDeps, action: ProjectActionSummary, sessionId: string, values: Record<string, string>): RunStartResult | undefined { const limit = Number.isFinite(action.runOptions.instanceLimit) ? Math.max(1, Math.floor(action.runOptions.instanceLimit)) : 1; const active = deps.runs.listRuns({ sessionId, actionId: action.id }).filter((run) => !isTerminal(run.status) && paramsEqual(run.params, values)); const existing = active.at(-1); if (!existing || active.length < limit) return undefined; return action.runOptions.instancePolicy === 'reject' ? { kind: 'rejected', reason: 'exclusive', run: existing } : { kind: 'already-running', run: existing }; }
 function enrichParamsError(message: string, action: ProjectActionSummary): string { const inputs = action.inputs ?? []; return inputs.length === 0 ? message : `${message} Declared inputs: ${inputs.map((input) => `${input.id}${input.required ? ' (required)' : ''}`).join(', ')}.`; }
-async function requestRunApproval(deps: ActionToolsDeps, action: ProjectActionSummary, values: Record<string, string>, exec: ToolRunContextLike, agent: ToolAgentLike, retry?: { runId: string; justification: string }): Promise<Extract<RunStartResult, { kind: 'approval-declined' }> | undefined> {
+
+const APPROVAL_POLICY_BLOCK = {
+  reason: 'approval-policy-disabled',
+  message: 'This Action needs run confirmation, but the current session disables approval prompts. Ask the user to switch to a permission preset with approval prompts enabled, then try again. Full file access does not authorize the run.',
+} as const;
+
+function approvalPromptsDisabled(deps: ActionToolsDeps, agent: ToolAgentLike | undefined): boolean {
+  const session = agent?.session;
+  const approval = deps.approval;
+  return session !== undefined && typeof approval?.overrideOf === 'function' && approval.overrideOf(session) === 'never';
+}
+
+function inheritedFullAccess(deps: ActionToolsDeps, agent: ToolAgentLike | undefined): SandboxExecutionPolicyLike | undefined {
+  if (!approvalPromptsDisabled(deps, agent)) return undefined;
+  // Resolve the existing policy, never request an elevated mode on this path.
+  const policy = deps.sandboxPolicy?.resolve({ session: agent?.session });
+  return policy?.mode === 'danger-full-access' ? policy : undefined;
+}
+
+async function requestRunApproval(deps: ActionToolsDeps, action: ProjectActionSummary, values: Record<string, string>, exec: ToolRunContextLike, agent: ToolAgentLike, retry?: { runId: string; justification: string }): Promise<(Extract<RunStartResult, { kind: 'approval-declined' }> & Partial<typeof APPROVAL_POLICY_BLOCK>) | undefined> {
+  if (exec.signal?.aborted) return { kind: 'approval-declined', actionId: action.id, outcome: 'cancelled' };
+  if (approvalPromptsDisabled(deps, agent)) return { kind: 'approval-declined', actionId: action.id, outcome: 'rejected', ...APPROVAL_POLICY_BLOCK };
   if (!deps.approval || !deps.sandboxPolicy) return { kind: 'approval-declined', actionId: action.id, outcome: 'unavailable' };
   const outcome = await deps.approval.request({
     agent, toolName: 'actions_run',
@@ -73,10 +97,15 @@ function createQueryTool(deps: ActionToolsDeps): ToolDefinitionLike {
   return { name: 'actions_query', description: 'Read Actions and session-owned runs from the current session workspace—the same catalog shown in its Actions panel. Omit selector (or use kind "catalog") for visible summaries. Use kind "action" for one effective definition; view "layers" returns agent-visible raw entries and revisions from independent global/workspace/session sources and is required before configuration changes. Use kind "run" with a runId for status and retained output; offset is a UTF-8 byte offset and the response contains nextOffset/truncated metadata. This tool never starts, cancels, or modifies anything, and never exposes another session\'s runs.', parameters: { type: 'object', properties: { selector: { oneOf: [{ type: 'object', properties: { kind: { const: 'catalog' } }, required: ['kind'], additionalProperties: false }, { type: 'object', properties: { kind: { const: 'action' }, actionId: { type: 'string' }, view: { type: 'string', enum: ['effective', 'layers'] } }, required: ['kind', 'actionId'], additionalProperties: false }, { type: 'object', properties: { kind: { const: 'run' }, runId: { type: 'string' }, offset: { type: 'number', minimum: 0 } }, required: ['kind', 'runId'], additionalProperties: false }] } }, additionalProperties: false }, output: { schema: { type: 'object' }, render: (_args, value) => renderJson(value) }, isConcurrencySafe: () => true,
     async execute(args, exec) {
       const record = asRecord(args); const workspace = resolveWorkspace(exec); const selector = record.selector === undefined ? { kind: 'catalog' } : asRecord(record.selector); const kind = selector.kind;
-      if (kind === 'catalog') { const loaded = await deps.catalog.loadCatalog(workspace, exec.agent?.id); const actions = loaded.actions.filter((action) => action.agentVisible !== false); return { workspace, sources: loaded.sources.filter((source) => source.errors.length > 0).map((source) => ({ layer: source.layer, ...(source.folder === undefined ? {} : { folder: source.folder }), errors: source.errors })), actions: actions.map((action: AgentActionView) => { const active = exec.agent ? latestActiveRun(deps, workspace, action.id, exec.agent.id) : undefined; const result: Record<string, unknown> = { id: action.id, label: action.label, sourceLayer: action.sourceLayer, approval: action.approval, status: active?.status ?? 'idle' }; if (action.detail) result.detail = action.detail; if (active) result.runId = active.id; if (action.inputs?.length) result.inputs = action.inputs.map((input) => ({ id: input.id, type: input.type, required: input.required === true, ...(input.description === undefined ? {} : { description: input.description }), ...(input.default === undefined ? {} : { default: input.default }), ...(input.options === undefined ? {} : { options: input.options }) })); return result; }) }; }
+      const promptsDisabled = (kind === 'catalog' || kind === 'action') && approvalPromptsDisabled(deps, exec.agent)
+        && !inheritedFullAccess(deps, exec.agent);
+      const runBlock = (action: ProjectActionSummary) => action.approval !== 'never' && promptsDisabled
+        ? { runBlock: APPROVAL_POLICY_BLOCK }
+        : {};
+      if (kind === 'catalog') { const loaded = await deps.catalog.loadCatalog(workspace, exec.agent?.id); const actions = loaded.actions.filter((action) => action.agentVisible !== false); return { workspace, sources: loaded.sources.filter((source) => source.errors.length > 0).map((source) => ({ layer: source.layer, ...(source.folder === undefined ? {} : { folder: source.folder }), errors: source.errors })), actions: actions.map((action: AgentActionView) => { const active = exec.agent ? latestActiveRun(deps, workspace, action.id, exec.agent.id) : undefined; const result: Record<string, unknown> = { id: action.id, label: action.label, sourceLayer: action.sourceLayer, approval: action.approval, status: active?.status ?? 'idle', ...runBlock(action) }; if (action.detail) result.detail = action.detail; if (active) result.runId = active.id; if (action.inputs?.length) result.inputs = action.inputs.map((input) => ({ id: input.id, type: input.type, required: input.required === true, ...(input.description === undefined ? {} : { description: input.description }), ...(input.default === undefined ? {} : { default: input.default }), ...(input.options === undefined ? {} : { options: input.options }) })); return result; }) }; }
       if (kind === 'run') { const agent = requireSessionAgent(exec); const runId = requiredString(selector, 'runId'); const inspection = ownedInspection(deps, runId, agent.id); if (inspection.action.agentVisible === false || (await deps.catalog.loadCatalog(workspace, agent.id)).actions.some((action) => action.id === inspection.action.id && action.agentVisible === false)) throw new ActionToolError('run-not-found', `Unknown action run: ${runId}`); const offset = optionalOffset(selector); return offset === undefined ? { ...inspection, action: agentAction(inspection.action) } : { ...inspection, action: agentAction(inspection.action), output: deps.runs.readOutput(runId, offset) }; }
       if (kind !== 'action') throw new ActionToolError('invalid-arguments', 'selector.kind must be catalog, action, or run.');
-      const actionId = requiredString(selector, 'actionId'); const action = findVisibleAction(await visibleActions(deps, workspace, exec.agent?.id), actionId); const runs = exec.agent ? deps.runs.listRuns({ workspace, actionId, sessionId: exec.agent.id }) : []; const latest = runs.at(-1); const result: Record<string, unknown> = { workspace, action: agentAction(action), latestRun: latest ? publicInspection(ownedInspection(deps, latest.id, exec.agent!.id)) : null };
+      const actionId = requiredString(selector, 'actionId'); const action = findVisibleAction(await visibleActions(deps, workspace, exec.agent?.id), actionId); const runs = exec.agent ? deps.runs.listRuns({ workspace, actionId, sessionId: exec.agent.id }) : []; const latest = runs.at(-1); const result: Record<string, unknown> = { workspace, action: agentAction(action), ...runBlock(action), latestRun: latest ? publicInspection(ownedInspection(deps, latest.id, exec.agent!.id)) : null };
       if (selector.view === 'layers') { if (action.sourceLayer === 'folder') throw new ActionToolError('invalid-arguments', 'Folder actions are repository-owned and do not have configurable layered entries.'); const agent = requireSessionAgent(exec); if (!deps.actionLayers) throw new ActionToolError('shell-unavailable', 'Action layer store is not wired.'); const hiddenIds = new Set((await deps.catalog.loadCatalog(workspace, agent.id)).actions.filter((entry) => entry.agentVisible === false).map((entry) => entry.id)); const layers = (await Promise.all((['global', 'workspace', 'session'] as const).map(async (layer) => { const snapshot = await deps.actionLayers!.inspect(layer, action.label, workspace, agent.id); return snapshot.entry && (!rawAgentVisible(snapshot.entry) || hiddenIds.has(`${layer}:${action.label}`)) ? null : { layer, ...snapshot }; }))).filter((entry) => entry !== null); result.layers = layers; result.provenance = { definition: action.sourceLayer }; }
       return result;
     } };
@@ -136,14 +165,17 @@ function createRunTool(deps: ActionToolsDeps): ToolDefinitionLike {
       };
       const conflict = conflictPrecheck(deps, action, agent.id, values);
       if (conflict) return maybeWait(conflict);
-      const elevated = retry !== undefined || action.approval !== 'never';
+      const inheritedPolicy = retry === undefined && action.approval !== 'never'
+        ? inheritedFullAccess(deps, agent)
+        : undefined;
+      const elevated = retry !== undefined || (action.approval !== 'never' && inheritedPolicy === undefined);
       if (elevated) {
         const declined = await requestRunApproval(deps, action, values, exec, agent, retry);
         if (declined) return declined;
       }
       if (exec.signal?.aborted) return { kind: 'approval-declined', actionId: action.id, outcome: 'cancelled' };
       const options: RunRequestOptions = { workspace, sessionId: agent.id, owner: agent, params: values, evaluatedSnapshot: true };
-      const policy = deps.sandboxPolicy?.resolve({ session: agent.session, ...(elevated ? { mode: 'danger-full-access' as const } : {}) });
+      const policy = inheritedPolicy ?? deps.sandboxPolicy?.resolve({ session: agent.session, ...(elevated ? { mode: 'danger-full-access' as const } : {}) });
       if (elevated && policy?.mode !== 'danger-full-access') return { kind: 'approval-declined', actionId: action.id, outcome: 'unavailable' };
       if (policy) options.sandboxPolicy = policy;
       if (retry) options.retryOf = retry.runId;

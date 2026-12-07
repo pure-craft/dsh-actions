@@ -53,13 +53,17 @@ Action 定义的唯一来源是独立的 `actions.json`（**JSONC**：允许注�
 
 ## approval（审批要求）
 
-- `never`（默认）：不询问。
-- `agent`：Agent 工具调用先经宿主审批通道向用户询问；面板不受影响。
-- `always`：Agent 询问；面板额外弹确认对话框（勾选 acknowledge）后才运行。
+**Agent 发起普通运行时，DSH 会话策略优先。** 切到「完全权限 + 不询问」后，已有的 `agent`、`always` 都无需改配置：Action 直接使用会话已有权限，不弹窗，也不额外提权。
 
-用户拒绝时返回 `approval-declined`（不启动任何实例）。删除数据、部署、写外部系统等不可逆操作必须标 `agent` 或 `always`。参数先求值，审批展示实际执行内容。
+| `approval` | Agent：完全权限 + 不询问 | Agent：允许询问 | Agent：受限权限 + 不询问 | 面板手动运行 |
+| --- | --- | --- | --- | --- |
+| `never`（默认） | 直接运行 | 继承会话权限，不询问 | 继承会话权限，不询问 | 不额外确认 |
+| `agent` | 直接运行 | 请求审批 | 不启动 | 不额外确认 |
+| `always` | 直接运行 | 请求审批 | 不启动 | 需要确认 |
 
-Agent 入口中，`never` 继承会话沙箱；`agent/always` 的审批明确包含本次 `danger-full-access`，批准后仅本次扩权，不改变会话策略。权限失败可以通过 `actions_run` 的 `retryRunId` 与 `justification` 重新申请审批。
+需要审批时，参数先求值，审批展示实际执行内容，并明确申请本次 `danger-full-access`；批准只对本次运行有效，不改变会话策略。用户拒绝时返回 `approval-declined`，不启动新实例。通过 `retryRunId` 与 `justification` 发起的提权重试仍需要单独审批。
+
+例如，已有的发布 Action 即使配置了 `approval: "always"`，在「完全权限 + 不询问」的会话中也能由 Agent 直接启动；从面板手动点击时仍需确认。
 
 ## presentation.panel（呈现档）
 

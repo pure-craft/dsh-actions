@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.3 — 2026-12-07
+
+### Changed
+
+- Normal Agent runs inherit existing full access without an extra Action approval when the DSH session explicitly disables approval prompts, including Actions configured with `approval: agent` or `approval: always`. No Action config changes are required. Restricted sessions do not gain permissions, and manual panel confirmation and elevated retry approval are unchanged.
+
 ## 0.5.2 — 2026-10-22
 
 ### Fixed

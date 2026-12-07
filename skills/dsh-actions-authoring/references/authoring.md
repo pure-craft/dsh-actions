@@ -163,11 +163,11 @@ In the panel, declared inputs render as a run form prefilled by (last run's para
 - `agent`: Agent tool calls (`actions_run`) ask the user through the host approval channel first; the human panel is unaffected.
 - `always`: Agent calls ask; the Web entry additionally demands an explicit confirmation (a risk dialog with an acknowledge checkbox) before the run starts.
 
-**Curation guidance**: mark actions that delete data, deploy, publish, or write to external systems with `agent` or `always` — an agent can then never start them silently. Read-only or local build/check actions need no approval.
+**Curation guidance**: mark actions that delete data, deploy, publish, or write to external systems with `agent` or `always` — an agent then needs confirmation unless the DSH session already has full access and explicitly disables prompts. Read-only or local build/check actions need no approval.
 
 A declined approval returns `approval-declined` (with outcome `rejected` / `cancelled` / `unavailable`) and starts nothing — this is distinct from the conflict protocol's `rejected`, where an instance already exists. `unavailable` means the deployment has no approval channel: the action fails closed rather than skipping the gate.
 
-Agent execution with `approval: agent/always` combines run confirmation with explicit one-time `danger-full-access` authorization. `never` inherits the session sandbox. Approval never changes session policy. For permission recovery, see operating.md: `actions_run` accepts `retryRunId` and `justification` for an approved replay of the original failed snapshot.
+A normal Agent run with `approval: agent/always` inherits existing full access without prompting when the DSH session explicitly disables prompts. Otherwise, Agent execution with `approval: agent/always` combines run confirmation with explicit one-time `danger-full-access` authorization. `never` inherits the session sandbox. Approval never changes session policy. For permission recovery, see operating.md: `actions_run` accepts `retryRunId` and `justification` for an approved replay of the original failed snapshot.
 
 ## Inheritance (`extends`)
 
